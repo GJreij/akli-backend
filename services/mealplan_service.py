@@ -411,7 +411,7 @@ def get_recipe_subrecipes(recipe_id: int) -> List[Dict[str, Any]]:
 
     resp = (
         supabase.table("recipe_subrecipe")
-        .select("max_serving, is_main, subrecipe(id, name, max_serving, kcal, protein, carbs, fat, is_side_salad)")
+        .select("max_serving, is_main, subrecipe(id, name, max_serving, kcal, protein, carbs, fat, is_side_salad, serving_step)")
         .eq("recipe_id", recipe_id)
         .execute()
     )
@@ -428,6 +428,7 @@ def get_recipe_subrecipes(recipe_id: int) -> List[Dict[str, Any]]:
             "max_serving": resolved_max,
             "is_main":     bool(rs.get("is_main")),
             "is_side_salad": bool(sub.get("is_side_salad")),
+            "serving_step": sub.get("serving_step"),
             "macros": {
                 "kcal":    float(sub.get("kcal")    or 0.0),
                 "protein": float(sub.get("protein") or 0.0),
@@ -498,7 +499,7 @@ def _get_house_salad() -> Dict[str, Any] | None:
         return cache["row"]
     res = (
         supabase.table("subrecipe")
-        .select("id, name, kcal, protein, carbs, fat")
+        .select("id, name, kcal, protein, carbs, fat, serving_step")
         .eq("name", HOUSE_SALAD_NAME)
         .eq("is_side_salad", True)
         .limit(1)
@@ -508,6 +509,7 @@ def _get_house_salad() -> Dict[str, Any] | None:
     house = None if not row else {
         "id":   row["id"],
         "name": row["name"],
+        "serving_step": row.get("serving_step"),
         "macros": {k: float(row.get(k) or 0.0) for k in ("kcal", "protein", "carbs", "fat")},
     }
     if cache is not None:
@@ -535,7 +537,8 @@ def apply_side_salad_rules(
         house = _get_house_salad()
         if house is None:
             return None
-        return {**salad, "id": house["id"], "name": house["name"], "macros": house["macros"]}
+        return {**salad, "id": house["id"], "name": house["name"], "macros": house["macros"],
+                "serving_step": house.get("serving_step")}
 
     if chosen_id is not None:
         if chosen_id == salad["id"]:
@@ -591,6 +594,35 @@ def side_salad_options(recipe_id: int, cache: Dict[int, List[Dict[str, Any]]] | 
 # =============================================================================
 # HELPERS
 # =============================================================================
+
+# Per-subrecipe serving step (subrecipe.serving_step), set by the kitchen:
+#   NULL -> the solver's normal grid (whatever the current rung uses)
+#   > 0  -> only multiples of that step, starting at one step (1 = whole
+#           servings only: 1, 2, 3 ... up to max_serving)
+#   0    -> "open": any amount (e.g. 1.13), for things weighed out of a pot
+# Reverting is clearing the column: NULL rows behave exactly as before.
+OPEN_STEP_MIN_SERVING = 0.5
+OPEN_STEP_DECIMALS = 2
+
+
+def _apply_serving_step_overrides(all_subs: List[Dict], servings_expr: Dict[int, Any]) -> None:
+    for i, s in enumerate(all_subs):
+        step = s.get("serving_step")
+        if step is None:
+            continue
+        step = float(step)
+        mx = s.get("max_serving")
+        if step <= 0:
+            servings_expr[i] = LpVariable(
+                f"open_{i}", lowBound=OPEN_STEP_MIN_SERVING,
+                upBound=(float(mx) if mx is not None else None), cat="Continuous",
+            )
+        else:
+            units_max = int(float(mx) // step + 1e-9) if mx is not None else None
+            if units_max is not None and units_max < 1:
+                units_max = 1
+            servings_expr[i] = step * LpVariable(f"step_{i}", lowBound=1, upBound=units_max, cat=LpInteger)
+
 
 def _compute_totals(all_subs: List[Dict], servings: Dict[int, float]) -> Dict[str, float]:
     """Sum macros across all subrecipes given a servings dict {index: serving_count}."""
@@ -983,6 +1015,8 @@ def _solve_lp_once(
         }
         servings_expr = {i: serving_step * y[i] for i in range(len(all_subs))}
 
+    _apply_serving_step_overrides(all_subs, servings_expr)
+
     # ------------------------------------------------------------------
     # Lock a meal's servings (post-confirmation swap only). The locked
     # meal's indices are fixed to the caller-supplied constants instead of
@@ -1343,7 +1377,9 @@ def _solve_lp_once(
 
     # Reconstruct integer servings from LP solution
     solved_servings = {
-        i: float(value(servings_expr[i]))
+        i: (round(float(value(servings_expr[i])), OPEN_STEP_DECIMALS)
+            if all_subs[i].get("serving_step") is not None and float(all_subs[i]["serving_step"]) <= 0
+            else float(value(servings_expr[i])))
         for i in range(len(all_subs))
     }
 
@@ -1468,6 +1504,7 @@ def optimize_subrecipes(
                 "is_main":      bool(s.get("is_main")),
                 "is_side_salad": bool(s.get("is_side_salad")),
                 "max_serving":  (float(int(max_serving)) if max_serving is not None else None),
+                "serving_step": s.get("serving_step"),
             })
 
     if not all_subs:
