@@ -606,12 +606,28 @@ OPEN_STEP_DECIMALS = 2
 OPEN_STEP_CAP_MARGIN = 0.01
 
 
-def _apply_serving_step_overrides(all_subs: List[Dict], servings_expr: Dict[int, Any]) -> None:
+def _fits_step(value: float, step: float) -> bool:
+    """Could this serving amount exist under this serving_step?"""
+    if step <= 0:
+        return value >= OPEN_STEP_MIN_SERVING - 1e-6
+    units = value / step
+    return units >= 1 - 1e-6 and abs(units - round(units)) < 1e-6
+
+
+def _apply_serving_step_overrides(
+    all_subs: List[Dict], servings_expr: Dict[int, Any], current: Dict[int, float] | None = None,
+) -> None:
+    """current: servings already on a confirmed order (meal swap: locked or
+    reference amounts). An item whose current amount doesn't fit its new
+    step (a 0.5 side salad booked before whole-only) keeps the default
+    step, or the swap could never be solved."""
     for i, s in enumerate(all_subs):
         step = s.get("serving_step")
         if step is None:
             continue
         step = float(step)
+        if current and i in current and not _fits_step(float(current[i]), step):
+            continue
         mx = s.get("max_serving")
         if step <= 0:
             servings_expr[i] = LpVariable(
@@ -1024,7 +1040,7 @@ def _solve_lp_once(
         }
         servings_expr = {i: serving_step * y[i] for i in range(len(all_subs))}
 
-    _apply_serving_step_overrides(all_subs, servings_expr)
+    _apply_serving_step_overrides(all_subs, servings_expr, {**(reference_servings or {}), **(locked_units or {})})
 
     # ------------------------------------------------------------------
     # Lock a meal's servings (post-confirmation swap only). The locked
