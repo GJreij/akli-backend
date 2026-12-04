@@ -603,6 +603,7 @@ def side_salad_options(recipe_id: int, cache: Dict[int, List[Dict[str, Any]]] | 
 # Reverting is clearing the column: NULL rows behave exactly as before.
 OPEN_STEP_MIN_SERVING = 0.5
 OPEN_STEP_DECIMALS = 2
+OPEN_STEP_CAP_MARGIN = 0.01
 
 
 def _apply_serving_step_overrides(all_subs: List[Dict], servings_expr: Dict[int, Any]) -> None:
@@ -964,6 +965,14 @@ def _solve_lp_once(
         _no_lunch_dinner  = None   # dropped in relaxed mode
         _apply_solo_caps  = False
 
+    # Open (step 0) amounts are rounded to OPEN_STEP_DECIMALS after the
+    # solve, and an LP answer tends to sit exactly on a cap — so the
+    # rounding alone could tip it a hair over. Aim 1 point inside.
+    if any(s.get("serving_step") is not None and float(s["serving_step"]) <= 0 for s in all_subs):
+        _breakfast_max -= OPEN_STEP_CAP_MARGIN
+        _snack_max     -= OPEN_STEP_CAP_MARGIN
+        _dl_diff       -= OPEN_STEP_CAP_MARGIN
+
     prob = LpProblem(label, LpMinimize)
 
     # ------------------------------------------------------------------
@@ -1282,6 +1291,13 @@ def _solve_lp_once(
         pass  # client's meal sizes replace the default distribution caps
     elif has_breakfast and has_lunch and has_dinner and has_snack:
         prob += kcal_by_type["snack"]     <= _snack_max     * total_K
+        prob += kcal_by_type["breakfast"] <= _breakfast_max * total_K
+        prob += kcal_by_type["dinner"] - kcal_by_type["lunch"] <= _dl_diff * kcal_by_type["lunch"]
+        prob += kcal_by_type["lunch"] - kcal_by_type["dinner"] <= _dl_diff * kcal_by_type["dinner"]
+
+    elif has_breakfast and has_lunch and has_dinner and not has_snack:
+        # Was missing: B+L+D days had no lunch/dinner balance rule at all
+        # (only the soft shape terms), so dinner could end up 2x lunch.
         prob += kcal_by_type["breakfast"] <= _breakfast_max * total_K
         prob += kcal_by_type["dinner"] - kcal_by_type["lunch"] <= _dl_diff * kcal_by_type["lunch"]
         prob += kcal_by_type["lunch"] - kcal_by_type["dinner"] <= _dl_diff * kcal_by_type["dinner"]

@@ -37,7 +37,7 @@ from run_study import classify_mode, culinary_adherence  # noqa: E402
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 DAYS_PATH = os.path.join(DATA_DIR, "real_orders_days_2026-11-10.json")
 FIXTURE_PATH = os.path.join(DATA_DIR, "real_orders_fixture_2026-11-10.json")
-OUT_PATH = os.path.join(DATA_DIR, "side_step_study_2026-12-04.json")
+OUT_PATH = os.path.join(DATA_DIR, os.environ.get("STUDY_OUT", "side_step_study_2026-12-04.json"))
 
 SIDE_SALADS = {44, 158, 159, 160, 161}
 FLEXIBLE = {24, 29, 32, 34, 46, 49, 52, 60, 61, 65, 68, 75, 81, 95, 96, 98, 101, 102, 103, 108, 109, 111, 112,
@@ -64,11 +64,11 @@ def build_steps(fixture, variant):
     all_ids = {s["id"] for subs in fixture["subs_by_recipe"].values() for s in subs}
     addons = {i for i in all_ids if i not in ever_main and i not in FLEXIBLE and i not in OPEN}
     steps = {}
-    if variant in ("salads_whole", "addons_whole", "addons_whole_open"):
+    if variant in ("salads_whole", "addons_whole", "salads_whole_open", "addons_whole_open"):
         steps.update({i: 1.0 for i in SIDE_SALADS})
     if variant in ("addons_whole", "addons_whole_open"):
         steps.update({i: 1.0 for i in addons})
-    if variant in ("open_only", "addons_whole_open"):
+    if variant in ("open_only", "salads_whole_open", "addons_whole_open"):
         steps.update({i: 0.0 for i in OPEN})
     return steps
 
@@ -155,7 +155,7 @@ def summarize(name, rs):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--limit", type=int)
-    ap.add_argument("--variants", default="baseline,salads_whole,addons_whole,open_only,addons_whole_open")
+    ap.add_argument("--variants", default="baseline,salads_whole,addons_whole,open_only,salads_whole_open,addons_whole_open")
     args = ap.parse_args()
     days = json.load(open(DAYS_PATH, encoding="utf-8"))["days"]
     if args.limit:
