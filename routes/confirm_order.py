@@ -83,7 +83,9 @@ def confirm_order():
             needs_cutlery=needs_cutlery,
         )
 
-        if status_code == 200:
+        if status_code == 200 and result.get("duplicate"):
+            log_event(user_id, "order_duplicate_blocked", {"order_id": result.get("order_id")})
+        elif status_code == 200:
             log_event(user_id, "order_created", {
                 "delivery_slot_id": delivery_slot_id,
                 "order_id": result.get("order_id") or result.get("id"),

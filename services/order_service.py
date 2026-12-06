@@ -1,9 +1,12 @@
 # services/order_service.py
 
 import os
+import logging
 import httpx
 from utils.supabase_client import supabase, SUPABASE_URL, SUPABASE_KEY
 from datetime import datetime, timedelta
+
+logger = logging.getLogger(__name__)
 
 NOTIFY_URL = f"{SUPABASE_URL}/functions/v1/meal-plan-notify"
 NOTIFY_WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "akli_webhook_3f9c2b8d_202")
@@ -33,6 +36,19 @@ class OrderService:
         meal_days = [d["date"] for d in (meal_plan.get("days") or []) if "date" in d]
         if not meal_days:
             return {"error": "No meal days found in meal plan."}, 400
+
+        # 1.5) duplicate-submit guard: if the client tapped "confirm" again
+        # (e.g. the first response never reached a flaky mobile browser),
+        # return the order that already exists instead of creating a second
+        # one with its own deliveries, payments and emails.
+        existing_id = self._find_recent_duplicate_order(user_id, meal_days)
+        if existing_id:
+            return {
+                "success": True,
+                "message": "Order already confirmed.",
+                "order_id": existing_id,
+                "duplicate": True,
+            }, 200
 
         # 2) determine if the slot is AM or PM based on start_time in delivery_slots
         try:
@@ -203,6 +219,36 @@ class OrderService:
             "message": "Order successfully confirmed.",
             "order_id": meal_plan_record["id"],
         }, 200
+
+    # ---------- DUPLICATE ORDER GUARD ----------
+
+    DUPLICATE_WINDOW_MINUTES = 10
+
+    def _find_recent_duplicate_order(self, user_id, meal_days):
+        """
+        Return the id of a meal_plan this user created in the last
+        DUPLICATE_WINDOW_MINUTES covering exactly the same meal dates,
+        or None. Best-effort: any lookup failure lets the order proceed.
+        """
+        try:
+            wanted = sorted(set(meal_days))
+            since = (datetime.utcnow() - timedelta(minutes=self.DUPLICATE_WINDOW_MINUTES)).isoformat() + "+00:00"
+            plans = (
+                self.sb.table("meal_plan")
+                .select("id, meal_plan_day(date)")
+                .eq("user_id", user_id)
+                .gte("created_at", since)
+                .order("created_at", desc=True)
+                .execute()
+                .data
+            ) or []
+            for p in plans:
+                dates = sorted({str(d.get("date"))[:10] for d in (p.get("meal_plan_day") or [])})
+                if dates == wanted:
+                    return p["id"]
+        except Exception as e:
+            logger.warning("duplicate order check failed: %s", e)
+        return None
 
     # ---------- SLOT PERIOD HELPER ----------
 
