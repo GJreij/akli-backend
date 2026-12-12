@@ -641,6 +641,39 @@ def _apply_serving_step_overrides(
             servings_expr[i] = step * LpVariable(f"step_{i}", lowBound=1, upBound=units_max, cat=LpInteger)
 
 
+# "Best of steps": the ladder tries whole servings first and used to keep the
+# first plate that fit the tolerance band. With open pot items absorbing the
+# fine-tuning, whole servings almost always fit, so halves were never tried
+# and macro accuracy dropped (study 2026-12-12: days within 10% on every
+# macro 40% -> 47% with this, p95 solve time +~0.1 s). Now, once a rung
+# succeeds, the same rung is also solved at the other granularities and a
+# finer plate wins only if its macro error is clearly lower.
+# 1.0 = always keep the finer one if at all better; higher = prefer simpler
+# plates. None = off (old behaviour: first feasible step wins).
+BEST_OF_STEPS_KEEP_FACTOR: float | None = 1.10
+_STEP_COARSENESS = {1.0: 0, SERVING_STEP_FINE: 1, "mixed_quarter": 2}
+
+
+def _solve_best_of_steps(solve_one, *args, **kwargs):
+    first = solve_one(*args, **kwargs)
+    if first is None or BEST_OF_STEPS_KEEP_FACTOR is None:
+        return first
+    tried = kwargs.get("serving_step")
+    cands = [(_STEP_COARSENESS.get(tried, 0), first)]
+    for step in _STEP_COARSENESS:
+        if step == tried:
+            continue
+        r = solve_one(*args, **{**kwargs, "serving_step": step})
+        if r is not None:
+            cands.append((_STEP_COARSENESS[step], r))
+    cands.sort(key=lambda c: c[0])  # simplest plate first
+    best = cands[0][1]
+    for _, r in cands[1:]:
+        if (r[1] or 0.0) * BEST_OF_STEPS_KEEP_FACTOR < (best[1] or 0.0):
+            best = r
+    return best
+
+
 def _compute_totals(all_subs: List[Dict], servings: Dict[int, float]) -> Dict[str, float]:
     """Sum macros across all subrecipes given a servings dict {index: serving_count}."""
     P = sum(servings[i] * s["macros"]["protein"] for i, s in enumerate(all_subs))
@@ -1619,7 +1652,7 @@ def optimize_subrecipes(
 
     # Bind the swap-only params once so every rung of the tolerance ladder
     # below gets them uniformly, without touching each of its call sites.
-    _solve = functools.partial(
+    _solve_one = functools.partial(
         _solve_lp_once,
         locked_meal_key=locked_meal_key,
         locked_units=locked_units,
@@ -1630,6 +1663,8 @@ def optimize_subrecipes(
         max_movement_pct=max_movement_pct,
         meal_goals=meal_goals,
     )
+    # Shaped days keep their finest-first order (meal sizes need it).
+    _solve = _solve_one if meal_goals else functools.partial(_solve_best_of_steps, _solve_one)
 
     # ------------------------------------------------------------------
     # 3a. Single-meal days: kcal + protein bounded, carbs/fat best-fit only.
