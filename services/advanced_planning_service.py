@@ -11,7 +11,10 @@ Rules (product decisions, 2026-11-12):
   - only users with user_beta_feature 'advanced_planning'
   - only subrecipes with is_flexible = true, or a recipe's main
     (recipe_subrecipe.is_main), may change — never the side salad
-  - servings in steps of 0.25, from 0.25 (never zero) up to 10
+  - servings the client sets: steps of 0.25, from 0.25 (never zero) up to 10
+  - servings the solver set on an "open" item (subrecipe.serving_step = 0,
+    weighed out of a pot) can be any 2-decimal amount (e.g. 1.38) and are
+    accepted as-is at confirm — only the client is held to the 0.25 grid
   - a day far from its target is only warned about client-side, never blocked
 """
 from __future__ import annotations
@@ -54,7 +57,7 @@ def _fetch_subrecipes(ids: List[int]) -> Dict[int, Dict[str, Any]]:
         return {}
     rows = (
         supabase.table("subrecipe")
-        .select("id, name, is_flexible, kcal, protein, carbs, fat")
+        .select("id, name, is_flexible, kcal, protein, carbs, fat, serving_step, max_serving")
         .in_("id", sorted(set(ids)))
         .execute()
         .data
@@ -97,6 +100,40 @@ def valid_servings(value: Any) -> float:
     if abs(steps - round(steps)) > 1e-6:
         raise AdvancedPlanningError(f"Servings must be in steps of {SERVING_STEP:g}")
     return round(steps) * SERVING_STEP
+
+
+def _is_open_step(row: Dict[str, Any] | None) -> bool:
+    step = (row or {}).get("serving_step")
+    return step is not None and float(step) <= 0
+
+
+def valid_confirm_servings(value: Any, row: Dict[str, Any] | None) -> float:
+    """At /confirm_order a plan mixes the client's hand-set amounts (always
+    on the 0.25 grid — /advanced_planning/apply only lets those through)
+    with the solver's own. On an open item (serving_step = 0) the solver
+    makes any 2-decimal amount, so such an amount is accepted there — and
+    only there: anything off the grid on any other item didn't come from
+    the solver or the editor."""
+    if not _is_open_step(row):
+        return valid_servings(value)
+    try:
+        return valid_servings(value)
+    except AdvancedPlanningError:
+        pass
+    from services.mealplan_service import OPEN_STEP_DECIMALS, OPEN_STEP_MIN_SERVING
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        raise AdvancedPlanningError("Servings must be a number")
+    mx = row.get("max_serving")
+    hi = min(SERVING_MAX, float(mx)) if mx is not None else SERVING_MAX
+    if (
+        v < OPEN_STEP_MIN_SERVING - 1e-9
+        or v > hi + 1e-9
+        or abs(v - round(v, OPEN_STEP_DECIMALS)) > 1e-9
+    ):
+        raise AdvancedPlanningError(f"Servings must be in steps of {SERVING_STEP:g}")
+    return round(v, OPEN_STEP_DECIMALS)
 
 
 def _recompute_day(day: Dict[str, Any], subs_by_id: Dict[int, Dict[str, Any]]) -> None:
@@ -232,6 +269,6 @@ def normalize_for_confirm(user_id: str, plan: Dict[str, Any]) -> Dict[str, Any]:
             for sub in meal.get("subrecipes") or []:
                 row = subs_by_id.get(sub.get("subrecipe_id"))
                 if is_adjustable(meal.get("recipe_id"), sub, row, main_pairs):
-                    sub["servings"] = valid_servings(sub.get("servings"))
+                    sub["servings"] = valid_confirm_servings(sub.get("servings"), row)
         _recompute_day(day, subs_by_id)
     return new_plan

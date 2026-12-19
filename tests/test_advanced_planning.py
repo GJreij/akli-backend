@@ -121,3 +121,66 @@ class FeatureGateTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+OPEN_SUBS = {
+    **SUBS,
+    150: {"id": 150, "name": "Batata Harra", "is_flexible": True, "kcal": 150, "protein": 3, "carbs": 25, "fat": 4,
+          "serving_step": 0, "max_serving": None},
+    46: {**SUBS[46], "serving_step": 0, "max_serving": 2},
+}
+
+
+def _open_plan():
+    plan = _plan()
+    plan["days"][0]["meals"][0]["subrecipes"].append(
+        {"subrecipe_id": 150, "name": "Batata Harra", "servings": 1.13, "macros": {}})
+    return plan
+
+
+@patch.object(aps, "_fetch_main_pairs", return_value=set())
+@patch.object(aps, "_fetch_subrecipes", side_effect=lambda ids: {i: OPEN_SUBS[i] for i in ids if i in OPEN_SUBS})
+@patch.object(aps, "has_feature", return_value=True)
+class OpenStepTest(unittest.TestCase):
+    """Solver-made open amounts (serving_step = 0) pass at confirm; the
+    client is still held to the 0.25 grid."""
+
+    def test_untouched_solver_amount_passes_confirm(self, *_):
+        # 2026-12-19 bug: client edits the Rice, the solver's 1.13 Batata Harra
+        # on the same day made /confirm_order 400.
+        out = aps.apply_changes("u1", _open_plan(), [
+            {"date": "2026-11-16", "meal_key": "lunch", "subrecipe_id": 68, "servings": 1.5},
+        ])
+        fixed = aps.normalize_for_confirm("u1", out)
+        subs = fixed["days"][0]["meals"][0]["subrecipes"]
+        self.assertEqual(subs[3]["servings"], 1.13)
+        self.assertEqual(subs[1]["servings"], 1.5)
+        self.assertEqual(fixed["days"][0]["totals"]["kcal"], round(212 + 88 * 1.5 + 37 + 150 * 1.13))
+
+    def test_client_still_on_quarter_grid_for_open_items(self, *_):
+        for bad in (1.13, 1.3):
+            with self.assertRaises(aps.AdvancedPlanningError, msg=bad):
+                aps.apply_changes("u1", _open_plan(), [
+                    {"date": "2026-11-16", "meal_key": "lunch", "subrecipe_id": 150, "servings": bad},
+                ])
+        out = aps.apply_changes("u1", _open_plan(), [
+            {"date": "2026-11-16", "meal_key": "lunch", "subrecipe_id": 150, "servings": 1.25},
+        ])
+        self.assertEqual(out["days"][0]["meals"][0]["subrecipes"][3]["servings"], 1.25)
+
+    def test_off_grid_rejected_on_non_open_item(self, *_):
+        out = aps.apply_changes("u1", _open_plan(), [
+            {"date": "2026-11-16", "meal_key": "lunch", "subrecipe_id": 150, "servings": 1.25},
+        ])
+        out["days"][0]["meals"][0]["subrecipes"][1]["servings"] = 1.13  # Rice Broth: normal step
+        with self.assertRaises(aps.AdvancedPlanningError):
+            aps.normalize_for_confirm("u1", out)
+
+    def test_open_amount_limits(self, *_):
+        for bad, sub_idx in ((0.4, 3), (1.137, 3), (2.13, 0), ("x", 3)):  # below min, 3 decimals, over max_serving 2
+            out = aps.apply_changes("u1", _open_plan(), [
+                {"date": "2026-11-16", "meal_key": "lunch", "subrecipe_id": 68, "servings": 1},
+            ])
+            out["days"][0]["meals"][0]["subrecipes"][sub_idx]["servings"] = bad
+            with self.assertRaises(aps.AdvancedPlanningError, msg=bad):
+                aps.normalize_for_confirm("u1", out)
