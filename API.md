@@ -431,7 +431,7 @@ builder):
     "promo_discount_amount": 5.0,
 
     "delivery": {
-      "fee_per_day": 3.5, "minimum_per_day_for_free_delivery": 25,
+      "fee_per_day": 3.5, "minimum_per_day_for_free_delivery": null,
       "delivery_days": 1, "delivery_fee": 3.5,
       "is_free_delivery": false, "waived_by_promo": false
     },
@@ -447,7 +447,7 @@ builder):
     },
 
     "daily_breakdown": [
-      { "date": "2026-08-25", "total_price": 23.5, "original_total_price": 26.9, "meals": 4, "delivery_applied": false, "delivery_fee": 0, "total_price_with_delivery": 23.5 }
+      { "date": "2026-08-25", "total_price": 23.5, "original_total_price": 26.9, "meals": 4, "delivery_applied": true, "delivery_fee": 3.5, "total_price_with_delivery": 27.0 }
     ]
   }
 }
@@ -465,9 +465,12 @@ builder):
   19% off, not 20%. If a volume rule has `stackable_with_promo: false`, the promo wins exclusively
   and the volume discount is voided entirely (and the promo is then recomputed against the
   original price).
-- **Delivery eligibility is based on the pre-discount daily total** (`< $25`/day, `DELIVERY_DAY_MINIMUM`)
-  — a promo code can waive delivery outright via `waives_delivery` on the promo record, independent
-  of that per-day threshold.
+- **Every delivered day pays the delivery fee**, whatever the day's price — there is no free-delivery
+  threshold. Only a promo code with `waives_delivery`, or an address override of $0, makes delivery free.
+- **Price-lock codes** (`promo_codes.discount_type = 'price_lock'`) reprice the order with the code's
+  `locked_prices` (same keys as `macro_price`, plus optional `free_delivery_from`). The promo discount
+  is the difference with today's price; the volume discount still applies.
+  `minimum_per_day_for_free_delivery` is `null` unless such a code sets `free_delivery_from`.
 
 ---
 

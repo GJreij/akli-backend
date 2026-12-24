@@ -8,10 +8,38 @@ from utils.event_logger import log_event
 
 checkout_bp = Blueprint("checkout", __name__)
 
-# -------------------------------
-# CONFIG
-# -------------------------------
-DELIVERY_DAY_MINIMUM = 25  # if a given day's total < 25, delivery applies for that day
+def _prices_from_row(row):
+    """A macro_price row (or a promo code's locked_prices, same keys) in the
+    `prices` dict shape expected by pricing_service's compute_* helpers."""
+    return {
+        "protein_price_per_g": row.get("proteing_g_price", 0) or 0,
+        "carbs_price_per_g": row.get("carbs_g_price", 0) or 0,
+        "fat_price_per_g": row.get("fat_g_price", 0) or 0,
+        "day_packaging_price": row.get("day_packaging_price", 0) or 0,
+        "recipe_packaging_price": row.get("recipe_packaging_price", 0) or 0,
+        "subrecipe_packaging_price": row.get("subrecipe_packaging_price", 0) or 0,
+        "single_meal_fee": float(row.get("single_meal_fee") or 0),
+        **kcal_discount_settings(row),
+    }
+
+
+def _day_list_price(day, prices):
+    """One day's food + packaging price before any discount."""
+    meals = day.get("meals", [])
+    kcal = (day.get("totals") or {}).get("kcal", 0)
+    price = prices["day_packaging_price"] + single_meal_fee(len(meals), prices)
+    for meal in meals:
+        macros = meal.get("macros") or {}
+        price += compute_macro_cost(
+            protein_g=macros.get("protein", 0) or 0,
+            carbs_g=macros.get("carbs", 0) or 0,
+            fat_g=macros.get("fat", 0) or 0,
+            kcal=kcal, prices=prices,
+        )["macro_cost_after_discount"]
+        price += compute_packaging_cost(
+            meals_count=1, subrecipes_count=len(meal.get("subrecipes", [])), prices=prices,
+        )
+    return price
 
 
 def _apply_minimum_order_fee(price, minimum_order_price):
@@ -81,16 +109,7 @@ def checkout_summary():
     minimum_order_price = float(price_data.get("minimum_order_price") or 0)
 
     # Shared `prices` dict shape expected by pricing_service's compute_* helpers
-    prices = {
-        "protein_price_per_g": protein_price,
-        "carbs_price_per_g": carbs_price,
-        "fat_price_per_g": fat_price,
-        "day_packaging_price": day_packaging_price,
-        "recipe_packaging_price": recipe_packaging_price,
-        "subrecipe_packaging_price": subrecipe_packaging_price,
-        "single_meal_fee": float(price_data.get("single_meal_fee") or 0),
-        **kcal_discount_settings(price_data),
-    }
+    prices = _prices_from_row(price_data)
     single_meal_fee_days = 0
     single_meal_fee_total = 0.0
 
@@ -119,7 +138,7 @@ def checkout_summary():
 
     for day in days:
         totals = day.get("totals", {})
-        day_price = day_packaging_price
+        day_price = _day_list_price(day, prices)
 
         if totals:
             kcal_values.append(totals.get("kcal", 0))
@@ -145,33 +164,11 @@ def checkout_summary():
         for meal in day.get("meals", []):
             total_meals += 1
 
-            macros = meal.get("macros") or {}
-            p = macros.get("protein", 0) or 0
-            c = macros.get("carbs", 0) or 0
-            f = macros.get("fat", 0) or 0
-
-
-            macro_result = compute_macro_cost(
-                protein_g=p, carbs_g=c, fat_g=f,
-                kcal=totals.get("kcal", 0),
-                prices=prices,
-            )
-            macro_cost = macro_result["macro_cost_after_discount"]
-
-            packaging_cost = compute_packaging_cost(
-                meals_count=1,
-                subrecipes_count=len(meal.get("subrecipes", [])),
-                prices=prices,
-            )
-
-            day_price += macro_cost + packaging_cost
-
-        # Part of the day's price like packaging (so discounts and the
-        # per-day delivery/minimum thresholds see it), surfaced separately
+        # Already in day_price, like packaging (so discounts and the
+        # per-day minimum threshold see it); surfaced separately
         # in price_breakdown.single_meal_fee for the checkout UI.
         day_single_fee = single_meal_fee(len(day.get("meals", [])), prices)
         if day_single_fee > 0:
-            day_price += day_single_fee
             single_meal_fee_days += 1
             single_meal_fee_total += day_single_fee
 
@@ -264,14 +261,39 @@ def checkout_summary():
 
     promo_discount_amount = promo_result["discount_amount"] if promo_valid else 0.0
 
+    # Price-lock code (e.g. AKLILOYAL): the order costs exactly what it would
+    # have cost at the prices stored on the code, volume discount included.
+    # The promo discount is simply the difference with today's price.
+    locked = promo_result.get("locked_prices") if promo_valid else None
+    locked_day_prices = []      # before volume discount, one per day
+    locked_volume_ratio = 1.0
+    if locked:
+        locked_unit_prices = _prices_from_row(locked)
+        # min(): a lock can never make a day more expensive than today.
+        locked_day_prices = [
+            min(_day_list_price(day, locked_unit_prices), current["total_price"])
+            for day, current in zip(days, daily_price_details)
+        ]
+        locked_total = sum(locked_day_prices)
+        locked_volume = (
+            apply_volume_discount(locked_total, number_of_days)["discount_amount"]
+            if volume_discount_amount > 0 else 0.0
+        )
+        locked_volume_ratio = 1 - locked_volume / locked_total if locked_total > 0 else 1.0
+        promo_discount_amount = round(
+            max(0.0, (total_price - volume_discount_amount) - (locked_total - locked_volume)), 2
+        )
+
     total_discount = min(volume_discount_amount + promo_discount_amount, total_price)
     final_price_after_discount = round(total_price - total_discount, 2)
     discount_ratio = (final_price_after_discount / total_price) if total_price > 0 else 1.0
 
     discounted_daily_price_details = []
-    for day in daily_price_details:
+    for i, day in enumerate(daily_price_details):
         original_price = day["total_price"]
-        discounted_price = round(original_price * discount_ratio, 2)
+        discounted_price = round(
+            locked_day_prices[i] * locked_volume_ratio if locked else original_price * discount_ratio, 2
+        )
 
         discounted_daily_price_details.append({
             **day,
@@ -280,10 +302,15 @@ def checkout_summary():
         })
 
     # ------------------------------------------------------------------
-    # STEP 4 — Delivery fee logic ✅ (per-day minimum, based on PRE-discount)
-    # A promo code can waive delivery entirely (e.g. an Athlete's free-service
-    # personal code), independent of the per-day minimum-order-value logic.
+    # STEP 4 — Delivery fee: every delivered day pays the fee, whatever the
+    # day is worth. Only a promo code with waives_delivery (e.g. an Athlete's
+    # free-service personal code) or an address override of $0 makes it free —
+    # or a price-lock code that also keeps a past free-delivery threshold
+    # (locked_prices.free_delivery_from, judged on the locked day price).
     # ------------------------------------------------------------------
+    free_delivery_from = (locked or {}).get("free_delivery_from")
+    if delivery_fee_is_override:
+        free_delivery_from = None  # an address override is charged every day
     waives_delivery = promo_result["status"] == "valid" and bool(promo_result.get("waives_delivery"))
 
     delivery_days = 0
@@ -292,21 +319,18 @@ def checkout_summary():
     minimum_order_days_affected = 0
 
     final_daily_breakdown = []
-    for day in discounted_daily_price_details:
+    for i, day in enumerate(discounted_daily_price_details):
         # discounted day total (after promo)
         discounted_total = day["total_price"]
 
         # original day total (pre-promo) — you already stored it above
         original_total = day["original_total_price"]
 
-        # ✅ eligibility based on PRE-discount total — except for an address
-        # with an admin-set delivery_fee_override: that fee is exact and
-        # charged EVERY day, never waived by the $25 free-delivery rule
-        # (otherwise any normal-sized day silently dropped it to free). A
-        # promo that waives delivery still wins, and an override of $0 is
-        # simply free.
-        needs_delivery = not waives_delivery and (
-            delivery_fee_is_override or original_total < DELIVERY_DAY_MINIMUM
+        # Charged every day, at the standard fee or this address's
+        # delivery_fee_override. A promo that waives delivery still wins.
+        needs_delivery = not waives_delivery and not (
+            free_delivery_from is not None
+            and round(locked_day_prices[i], 2) >= float(free_delivery_from)
         )
         day_delivery_fee = delivery_price_per_day if needs_delivery else 0
 
@@ -324,12 +348,14 @@ def checkout_summary():
         # commission/discount-correction math reads off the payment row this
         # day becomes; the fee rides in total_price_with_delivery only, same
         # treatment as delivery_fee.
-        # Judged on the PRE-discount day price (same as delivery above) and
+        # Judged on the PRE-discount day price and
         # then discounted like the food: a promo or volume discount must
         # never be what pushes a day under the minimum, and a 100% promo
         # code makes the day fully free — no $minimum left over.
-        _, day_minimum_fee = _apply_minimum_order_fee(original_total, minimum_order_price)
-        day_minimum_fee = round(day_minimum_fee * discount_ratio, 2)
+        minimum_base = locked_day_prices[i] if locked else original_total
+        minimum_ratio = locked_volume_ratio if locked else discount_ratio
+        _, day_minimum_fee = _apply_minimum_order_fee(minimum_base, minimum_order_price)
+        day_minimum_fee = round(day_minimum_fee * minimum_ratio, 2)
         if day_minimum_fee > 0:
             total_minimum_order_fee += day_minimum_fee
             minimum_order_days_affected += 1
@@ -444,9 +470,9 @@ def checkout_summary():
 
             "delivery": {
                 "fee_per_day": delivery_price_per_day,
-                # None when this address's override applies every day —
-                # there is no free-delivery threshold for it.
-                "minimum_per_day_for_free_delivery": None if delivery_fee_is_override else DELIVERY_DAY_MINIMUM,
+                # None = every day pays. Only set when a price-lock code
+                # keeps the old free-delivery rule for this client.
+                "minimum_per_day_for_free_delivery": free_delivery_from,
                 "delivery_days": delivery_days,
                 "delivery_fee": round(delivery_fee, 2),
                 "is_free_delivery": delivery_fee == 0,
@@ -477,7 +503,7 @@ def checkout_summary():
                 "final_price": weekly_price_final,
             },
 
-            # Kept for kitchen/ops use (delivery-per-day eligibility,
+            # Kept for kitchen/ops use (per-day delivery fee,
             # operational cost tracking) — no longer the customer-facing
             # billing unit, see "weekly_price" above.
             "daily_breakdown": final_daily_breakdown,

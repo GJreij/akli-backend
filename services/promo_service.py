@@ -250,6 +250,10 @@ def validate_and_apply_promo_code(
     elif discount_type == "fixed":
         discount = discount_value
         msg = f"Promo applied! You saved ${discount_value}."
+    elif discount_type == "price_lock":
+        # Reprices the whole order with promo["locked_prices"]. The amount
+        # depends on every day's macros, so checkout_summary computes it.
+        msg = "Promo applied! You keep our previous prices."
     else:
         # Unknown discount_type; treat as no discount but "applied"
         discount = 0.0
@@ -272,4 +276,5 @@ def validate_and_apply_promo_code(
         "affiliate_id": commission_info["affiliate_id"],
         "commission_rate": commission_info["commission_rate"],
         "waives_delivery": bool(promo.get("waives_delivery")),
+        "locked_prices": promo.get("locked_prices") if discount_type == "price_lock" else None,
     }

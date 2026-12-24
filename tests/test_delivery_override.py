@@ -1,9 +1,8 @@
 # tests/test_delivery_override.py
 """
-An address's admin-set delivery_fee_override is the exact fee for that
-address and applies to EVERY delivery day — the $25 free-delivery rule only
-governs the standard fee. Before this, any day over $25 silently dropped an
-overridden fee to free.
+Every delivered day pays the delivery fee, whatever the day is worth: the
+standard fee, or the address's admin-set delivery_fee_override. Only a promo
+code that waives delivery (or a $0 override) makes it free.
 
 Run from the mealplanner-flask/ directory:
 
@@ -59,15 +58,29 @@ class DeliveryOverrideTests(unittest.TestCase):
         self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
         return resp.get_json()["price_breakdown"]
 
-    def test_big_day_is_free_with_standard_fee(self):
+    def test_standard_fee_is_charged_every_day_whatever_the_price(self):
         bd = self._run(2.0, False)
         big, small = bd["daily_breakdown"]
         self.assertGreaterEqual(big["original_total_price"], 25)
-        self.assertEqual(big["delivery_fee"], 0)
+        self.assertEqual(big["delivery_fee"], 2.0)
         self.assertEqual(small["delivery_fee"], 2.0)
-        self.assertEqual(bd["delivery"]["minimum_per_day_for_free_delivery"], 25)
+        self.assertEqual(bd["delivery"]["delivery_days"], 2)
+        self.assertEqual(bd["delivery"]["delivery_fee"], 4.0)
+        self.assertFalse(bd["delivery"]["is_free_delivery"])
+        self.assertIsNone(bd["delivery"]["minimum_per_day_for_free_delivery"])
 
-    def test_override_is_charged_every_day_even_over_25(self):
+    def test_delivery_waiving_promo_wins_over_standard_fee(self):
+        promo = {**NO_PROMO_RESULT, "status": "valid", "waives_delivery": True}
+        bd = self._run(2.0, False, promo)
+        self.assertEqual([d["delivery_fee"] for d in bd["daily_breakdown"]], [0, 0])
+        self.assertTrue(bd["delivery"]["waived_by_promo"])
+
+    def test_normal_promo_still_pays_delivery(self):
+        promo = {**NO_PROMO_RESULT, "status": "valid", "discount_amount": 5.0}
+        bd = self._run(2.0, False, promo)
+        self.assertEqual([d["delivery_fee"] for d in bd["daily_breakdown"]], [2.0, 2.0])
+
+    def test_override_is_charged_every_day(self):
         bd = self._run(3.5, True)
         self.assertGreaterEqual(bd["daily_breakdown"][0]["original_total_price"], 25)
         self.assertEqual([d["delivery_fee"] for d in bd["daily_breakdown"]], [3.5, 3.5])
