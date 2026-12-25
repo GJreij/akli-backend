@@ -44,6 +44,47 @@ def _salad_status(default_ids, actual_ids, subrecipes_by_id):
     return {"status": status, "usual": names(default_ids), "packed": names(actual_ids)}
 
 
+def _salad_notes(user_ids, salad_ids):
+    """{(user_id, salad subrecipe_id): {"comment", "instruction"}}
+
+    The client's own note on that salad (user_side_salad_preference) plus the
+    kitchen's instruction for it, if one was written for that exact note
+    (kitchen_comment_handling). Same rule as the kitchen screens: a note
+    belongs to one salad, never to another one or to the whole dish.
+    """
+    if not user_ids or not salad_ids:
+        return {}
+    prefs = fetch_all(lambda lo, hi: (
+        supabase.table("user_side_salad_preference")
+        .select("id, user_id, subrecipe_id, comment")
+        .in_("user_id", user_ids)
+        .in_("subrecipe_id", salad_ids)
+        .not_.is_("comment", None)
+        .order("id")
+        .range(lo, hi)
+    ))
+    notes = {
+        (p["user_id"], p["subrecipe_id"]): {"comment": p["comment"].strip(), "instruction": None}
+        for p in prefs if (p.get("comment") or "").strip()
+    }
+    if not notes:
+        return {}
+    handling = fetch_all(lambda lo, hi: (
+        supabase.table("kitchen_comment_handling")
+        .select("id, user_id, subrecipe_id, comment, instruction")
+        .in_("user_id", list({uid for uid, _ in notes}))
+        .in_("subrecipe_id", salad_ids)
+        .order("id")
+        .range(lo, hi)
+    ))
+    for h in handling:
+        note = notes.get((h["user_id"], h["subrecipe_id"]))
+        # An instruction written for an older version of the note no longer applies.
+        if note and (h.get("comment") or "").strip() == note["comment"]:
+            note["instruction"] = (h.get("instruction") or "").strip() or None
+    return notes
+
+
 def get_packaging_view(start_date, end_date):
 
     # --- 1. Deliveries between dates ---
@@ -178,6 +219,11 @@ def get_packaging_view(start_date, end_date):
         if _is_salad(rs["subrecipe_id"]):
             default_salads_by_recipe.setdefault(rs["recipe_id"], set()).add(rs["subrecipe_id"])
 
+    # --- 9. client notes on the salads actually packed ---
+    salad_notes = _salad_notes(
+        user_ids, list({s["subrecipe_id"] for s in servings if _is_salad(s["subrecipe_id"])})
+    )
+
     # -------------------------------------------------------------------------
     # ------------------------- GROUPING STARTS HERE ---------------------------
     # -------------------------------------------------------------------------
@@ -240,6 +286,7 @@ def get_packaging_view(start_date, end_date):
                         "subrecipe_name": subrecipes_by_id.get(serv["subrecipe_id"], {}).get("name"),
                         "serving_size": serv["recipe_subrecipe_serving_calculated"],
                         "is_side_salad": _is_salad(serv["subrecipe_id"]),
+                        "salad_note": salad_notes.get((delivery["user_id"], serv["subrecipe_id"])),
                     })
 
                 packaging_output[d_date][slot_id]["clients"][client_key]["recipes"].append({

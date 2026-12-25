@@ -620,6 +620,8 @@ Per-delivery-slot, per-client packaging checklist for a date range.
 
 **200 response:** array of `{ "delivery_date": ..., "slots": [ { "slot_id", "start_time", "end_time", "clients": [ { "name", "last_name", "recipes": [ { "meal_plan_day_recipe_id", "meal_type", "recipe_name", "packaging_status", "subrecipes": [...] } ] } ] } ] }` — matches `PackagingDay` in `flask.ts`.
 
+Side-salad entries in `subrecipes` carry `salad_note`: `{ "comment", "instruction" }` (the client's note on that salad and the kitchen's instruction for it), or `null`.
+
 **Errors:** `400` missing dates.
 
 ---
