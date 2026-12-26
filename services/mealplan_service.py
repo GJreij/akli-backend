@@ -5,10 +5,12 @@ from collections import defaultdict
 
 from flask import g, has_app_context
 from pulp import (
-    LpProblem, LpMinimize, LpVariable, lpSum, LpInteger, LpBinary, value,
-    PULP_CBC_CMD, LpStatus
+    LpProblem, LpMinimize, LpVariable, lpSum, LpInteger, LpBinary, LpContinuous, value,
+    LpStatus
 )
+from services.lp_solver import get_solver
 from utils.supabase_client import supabase
+from utils.supabase_paging import fetch_all
 
 
 def _request_cache(name: str) -> Dict | None:
@@ -58,6 +60,10 @@ BASE_MACRO_TOLERANCES = [0.15, 0.18, 0.22, 0.25]
 # often infeasible, and leaving BOTH soft let kcal collapse by ~50% to
 # protect a macro instead).
 SAFETY_NET_KCAL_TOL = 0.40
+# Tried tightest first (2026-12-26). Going straight to 0.40 let the solver give
+# up to 30% of the day's calories, almost all of it carbs, just to keep protein
+# and fat exact: real days came out at 1500 kcal on a 2020 target.
+SAFETY_NET_KCAL_TOLS = [0.08, 0.15, 0.25, SAFETY_NET_KCAL_TOL]
 
 # kcal-per-gram for each macro, used to convert a gram target into its
 # share of total daily kcal.
@@ -393,6 +399,55 @@ def meal_shape_report(
 # DATA FETCHING
 # =============================================================================
 
+_RECIPE_SUBRECIPE_COLUMNS = (
+    "recipe_id, max_serving, is_main, "
+    "subrecipe(id, name, max_serving, kcal, protein, carbs, fat, is_side_salad, serving_step)"
+)
+_PREFETCH_CHUNK = 200
+
+
+def _subrecipe_from_row(rs: Dict[str, Any]) -> Dict[str, Any]:
+    sub = rs.get("subrecipe") or {}
+    override = rs.get("max_serving")
+    return {
+        "id":          sub.get("id"),
+        "name":        sub.get("name"),
+        "max_serving": override if override is not None else sub.get("max_serving"),
+        "is_main":     bool(rs.get("is_main")),
+        "is_side_salad": bool(sub.get("is_side_salad")),
+        "serving_step": sub.get("serving_step"),
+        "macros": {
+            "kcal":    float(sub.get("kcal")    or 0.0),
+            "protein": float(sub.get("protein") or 0.0),
+            "carbs":   float(sub.get("carbs")   or 0.0),
+            "fat":     float(sub.get("fat")     or 0.0),
+        },
+    }
+
+
+def prefetch_recipe_subrecipes(recipe_ids) -> None:
+    """Load many recipes' subrecipes into the request cache with one query,
+    instead of one query per recipe as each is first solved. No-op outside a
+    request, where get_recipe_subrecipes doesn't cache either."""
+    cache = _request_cache("recipe_subrecipes")
+    if cache is None:
+        return
+    missing = sorted({rid for rid in recipe_ids if rid is not None and rid not in cache})
+    for start in range(0, len(missing), _PREFETCH_CHUNK):
+        chunk = missing[start:start + _PREFETCH_CHUNK]
+        rows = fetch_all(lambda lo, hi: (
+            supabase.table("recipe_subrecipe")
+            .select(_RECIPE_SUBRECIPE_COLUMNS)
+            .in_("recipe_id", chunk)
+            .order("id")
+            .range(lo, hi)
+        ))
+        loaded: Dict[int, List[Dict[str, Any]]] = {rid: [] for rid in chunk}
+        for rs in rows:
+            loaded[rs["recipe_id"]].append(_subrecipe_from_row(rs))
+        cache.update(loaded)
+
+
 def get_recipe_subrecipes(recipe_id: int) -> List[Dict[str, Any]]:
     """Return subrecipes linked to a recipe, enriched with per-serving macros.
 
@@ -411,31 +466,12 @@ def get_recipe_subrecipes(recipe_id: int) -> List[Dict[str, Any]]:
 
     resp = (
         supabase.table("recipe_subrecipe")
-        .select("max_serving, is_main, subrecipe(id, name, max_serving, kcal, protein, carbs, fat, is_side_salad, serving_step)")
+        .select(_RECIPE_SUBRECIPE_COLUMNS)
         .eq("recipe_id", recipe_id)
         .execute()
     )
 
-    subrecipes = []
-    for rs in resp.data or []:
-        sub = rs.get("subrecipe") or {}
-        override = rs.get("max_serving")
-        base = sub.get("max_serving")
-        resolved_max = override if override is not None else base
-        subrecipes.append({
-            "id":          sub.get("id"),
-            "name":        sub.get("name"),
-            "max_serving": resolved_max,
-            "is_main":     bool(rs.get("is_main")),
-            "is_side_salad": bool(sub.get("is_side_salad")),
-            "serving_step": sub.get("serving_step"),
-            "macros": {
-                "kcal":    float(sub.get("kcal")    or 0.0),
-                "protein": float(sub.get("protein") or 0.0),
-                "carbs":   float(sub.get("carbs")   or 0.0),
-                "fat":     float(sub.get("fat")     or 0.0),
-            },
-        })
+    subrecipes = [_subrecipe_from_row(rs) for rs in resp.data or []]
 
     if cache is not None:
         cache[recipe_id] = subrecipes
@@ -616,6 +652,7 @@ def _fits_step(value: float, step: float) -> bool:
 
 def _apply_serving_step_overrides(
     all_subs: List[Dict], servings_expr: Dict[int, Any], current: Dict[int, float] | None = None,
+    int_cat: str = LpInteger,
 ) -> None:
     """current: servings already on a confirmed order (meal swap: locked or
     reference amounts). An item whose current amount doesn't fit its new
@@ -638,7 +675,7 @@ def _apply_serving_step_overrides(
             units_max = int(float(mx) // step + 1e-9) if mx is not None else None
             if units_max is not None and units_max < 1:
                 units_max = 1
-            servings_expr[i] = step * LpVariable(f"step_{i}", lowBound=1, upBound=units_max, cat=LpInteger)
+            servings_expr[i] = step * LpVariable(f"step_{i}", lowBound=1, upBound=units_max, cat=int_cat)
 
 
 # "Best of steps": the ladder tries whole servings first and used to keep the
@@ -933,6 +970,7 @@ def _solve_lp_once(
     reference_servings: Dict[int, float] | None = None,
     max_movement_pct: float | None = None,
     meal_goals: Dict[str, Dict[str, Any]] | None = None,
+    relaxed: bool = False,
 ) -> Tuple[List[Dict], float, Dict] | None:
     """
     Build and solve one LP instance.
@@ -988,6 +1026,10 @@ def _solve_lp_once(
        checks like any other cost rather than being a surprise tacked on
        after the fact.
 
+    10. relaxed=True lets servings be any amount instead of whole steps, and
+        returns an empty result meaning only "a solution exists". Used by
+        _ladder_can_fit to rule out hopeless days with one solve.
+
     Returns None if the LP is infeasible or non-optimal.
     """
     culinary_tag = "strict" if strict_culinary else "relaxed"
@@ -1023,6 +1065,7 @@ def _solve_lp_once(
         _dl_diff       -= OPEN_STEP_CAP_MARGIN
 
     prob = LpProblem(label, LpMinimize)
+    int_cat = LpContinuous if relaxed else LpInteger
 
     # ------------------------------------------------------------------
     # Decision variables. "mixed_quarter": per-subrecipe unit step — 0.25
@@ -1039,7 +1082,7 @@ def _solve_lp_once(
                     int(round(float(all_subs[i]["max_serving"]) / step_by_index[i]))
                     if all_subs[i]["max_serving"] is not None else None
                 ),
-                cat=LpInteger,
+                cat=int_cat,
             )
             for i in range(len(all_subs))
         }
@@ -1050,7 +1093,7 @@ def _solve_lp_once(
                 f"x_{i}",
                 lowBound=1,
                 upBound=(int(s["max_serving"]) if s["max_serving"] is not None else None),
-                cat=LpInteger,
+                cat=int_cat,
             )
             for i, s in enumerate(all_subs)
         }
@@ -1067,13 +1110,13 @@ def _solve_lp_once(
                     int(round(float(all_subs[i]["max_serving"]) / serving_step))
                     if all_subs[i]["max_serving"] is not None else None
                 ),
-                cat=LpInteger,
+                cat=int_cat,
             )
             for i in range(len(all_subs))
         }
         servings_expr = {i: serving_step * y[i] for i in range(len(all_subs))}
 
-    _apply_serving_step_overrides(all_subs, servings_expr, {**(reference_servings or {}), **(locked_units or {})})
+    _apply_serving_step_overrides(all_subs, servings_expr, {**(reference_servings or {}), **(locked_units or {})}, int_cat)
 
     # ------------------------------------------------------------------
     # Lock a meal's servings (post-confirmation swap only). The locked
@@ -1435,10 +1478,12 @@ def _solve_lp_once(
     # ------------------------------------------------------------------
     # Solve
     # ------------------------------------------------------------------
-    prob.solve(PULP_CBC_CMD(msg=False))
+    prob.solve(get_solver())
 
     if LpStatus[prob.status] != "Optimal":
         return None
+    if relaxed:
+        return [], 0.0, {}
 
     # Reconstruct integer servings from LP solution
     solved_servings = {
@@ -1498,6 +1543,30 @@ def _solve_lp_once(
 # PUBLIC ENTRY POINT
 # =============================================================================
 
+def _ladder_can_fit(solve_one, all_subs, P_t, C_t, F_t, kcal_t, **kwargs) -> bool:
+    """Could ANY rung of the multi-meal tolerance ladder succeed?
+
+    One solve with every rung's loosest rule at once: widest kcal and macro
+    bands, relaxed culinary caps, and servings free to be any amount from the
+    smallest step up. Every real rung is a stricter version of this, so if
+    this has no solution none of them do, and up to 24 failing solves are
+    skipped. True proves nothing — the ladder then runs as usual."""
+    return solve_one(
+        all_subs=all_subs, P_t=P_t, C_t=C_t, F_t=F_t, kcal_t=kcal_t,
+        serving_step="mixed_quarter",
+        fine_eligible=set(range(len(all_subs))),  # 0.25 minimum everywhere
+        tol=max(kcal_tolerance(kcal_t, b) for b in KCAL_TOLERANCES) + 1e-6,
+        macro_tols={
+            name: max(macro_tolerance(name, target, kcal_t, b) for b in BASE_MACRO_TOLERANCES) + 1e-6
+            for name, target in (("protein", P_t), ("carbs", C_t), ("fat", F_t))
+        },
+        strict_culinary=False,
+        macro_hard_bounds=True,
+        relaxed=True,
+        **kwargs,
+    ) is not None
+
+
 def optimize_subrecipes(
     recipes_by_meal: Dict[str, Dict[str, Any]],
     macro_target: Dict[str, float],
@@ -1552,6 +1621,7 @@ def optimize_subrecipes(
     # ------------------------------------------------------------------
     # 1. Flatten all subrecipes across meals
     # ------------------------------------------------------------------
+    prefetch_recipe_subrecipes(info["recipe_id"] for info in recipes_by_meal.values())
     side_prefs = get_side_salad_prefs(user_id)
     all_subs: List[Dict] = []
     for meal_key, info in recipes_by_meal.items():
@@ -1746,7 +1816,11 @@ def optimize_subrecipes(
     #    subrecipes (mains in a multi-subrecipe meal) to a 0.25 step while
     #    everything else stays on 0.5, in the same LP.
     # ------------------------------------------------------------------
-    for strict_culinary in (True, False):
+    ladder_can_fit = _ladder_can_fit(
+        _solve_one, all_subs, P_t, C_t, F_t, kcal_t,
+        recipes_by_meal=recipes_by_meal, allow_under_kcal=allow_under_kcal,
+    )
+    for strict_culinary in ((True, False) if ladder_can_fit else ()):
         for base_kcal_tol, base_macro_tol in zip(KCAL_TOLERANCES, BASE_MACRO_TOLERANCES):
             tol = kcal_tolerance(kcal_t, base_kcal_tol)
             macro_tols = {
@@ -1793,26 +1867,27 @@ def optimize_subrecipes(
     #     resolve the reproduced case (1372 -> 2508 kcal, against the same
     #     2784 target, same recipes).
     # ------------------------------------------------------------------
-    for strict_culinary in (False, True):
-        for step in STEPS:
-            result = _solve(
-                all_subs=all_subs,
-                recipes_by_meal=recipes_by_meal,
-                P_t=P_t,
-                C_t=C_t,
-                F_t=F_t,
-                kcal_t=kcal_t,
-                serving_step=step,
-                tol=kcal_tolerance(kcal_t, SAFETY_NET_KCAL_TOL),
-                macro_tols={"protein": 0.0, "carbs": 0.0, "fat": 0.0},
-                allow_under_kcal=allow_under_kcal,
-                strict_culinary=strict_culinary,
-                hard_bounds=True,
-                macro_hard_bounds=False,
-                fine_eligible=fine_eligible,
-            )
-            if result is not None:
-                return result
+    for net_tol in SAFETY_NET_KCAL_TOLS:
+        for strict_culinary in (False, True):
+            for step in STEPS:
+                result = _solve(
+                    all_subs=all_subs,
+                    recipes_by_meal=recipes_by_meal,
+                    P_t=P_t,
+                    C_t=C_t,
+                    F_t=F_t,
+                    kcal_t=kcal_t,
+                    serving_step=step,
+                    tol=kcal_tolerance(kcal_t, net_tol),
+                    macro_tols={"protein": 0.0, "carbs": 0.0, "fat": 0.0},
+                    allow_under_kcal=allow_under_kcal,
+                    strict_culinary=strict_culinary,
+                    hard_bounds=True,
+                    macro_hard_bounds=False,
+                    fine_eligible=fine_eligible,
+                )
+                if result is not None:
+                    return result
 
     # ------------------------------------------------------------------
     # 3c. True best-effort: same LP, same objective, hard bounds dropped

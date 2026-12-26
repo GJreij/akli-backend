@@ -1,11 +1,13 @@
 from flask import Blueprint, request, jsonify
 from datetime import datetime, timedelta
 import random
+import time
 from collections import defaultdict
 
 from utils.supabase_client import supabase
 from services.mealplan_service import (
     optimize_subrecipes,
+    prefetch_recipe_subrecipes,
     meal_shape_report,
     apply_weekly_carryover,
     carryover_settings,
@@ -13,6 +15,7 @@ from services.mealplan_service import (
     side_salad_options,
 )
 from services import daily_menu_service as dms
+from services import dish_search
 from services.weekly_menu_service import available_on
 from utils.event_logger import log_event
 
@@ -30,6 +33,12 @@ mealplan_bp = Blueprint("mealplan", __name__)
 # incompatible with an average-target template, so sharing it makes the LP
 # harder to satisfy.
 HIGH_KCAL_THRESHOLD = 2800
+
+# Time for looking for better dishes on days that miss the target
+# (services/dish_search.py), shared by the whole plan. No search starts once
+# the request is this old: Heroku cuts a request off at 30s.
+DISH_SEARCH_BUDGET_S = 5.0
+DISH_SEARCH_LATEST_S = 18.0
 
 
 # =============================================================================
@@ -100,6 +109,7 @@ def check_meal_plan_conflict():
 
 @mealplan_bp.route("/generate_meal_plan", methods=["POST"])
 def generate_meal_plan():
+    request_started = time.monotonic()
     data = request.get_json() or {}
 
     # ------------------------------------------------------------------
@@ -338,6 +348,7 @@ def generate_meal_plan():
     all_recipe_ids  = [r["id"] for r in all_recipes]
     active_weekdays = list({d.weekday() for d in available_dates})
 
+    prefetch_recipe_subrecipes(all_recipe_ids)
     flex_stats       = dms.prefetch_flex_stats(all_recipe_ids)
     recipe_macros    = dms.prefetch_recipe_macros(all_recipe_ids)
     popularity       = dms.prefetch_weekday_popularity(all_recipe_ids, active_weekdays)
@@ -396,6 +407,7 @@ def generate_meal_plan():
 
     cumulative_deviation: dict = {"protein_g": 0.0, "carbs_g": 0.0, "fat_g": 0.0, "kcal": 0.0}
     current_week_index: int | None = None
+    search_left = DISH_SEARCH_BUDGET_S
 
     for day_index, date in enumerate(available_dates):
         # Reset the carryover accumulator at each 7-calendar-day boundary
@@ -425,6 +437,7 @@ def generate_meal_plan():
         # sees this client's picks.
         template_for_date = {} if is_high_kcal else week_templates.get(date, {})
 
+        batch_counts = dms.build_batch_counts(other_orders.get(date), template_for_date)
         recipes_by_meal = dms.apply_client_overrides(
             template_for_date=template_for_date,
             meals_map=meals_map,
@@ -437,7 +450,7 @@ def generate_meal_plan():
             previous_day_recipes=previous_day_recipes,
             rng=rng,
             # Swaps lean toward what the kitchen already cooks that day.
-            batch_counts=dms.build_batch_counts(other_orders.get(date), template_for_date),
+            batch_counts=batch_counts,
         )
 
         if not recipes_by_meal:
@@ -462,35 +475,57 @@ def generate_meal_plan():
             recipes_by_meal, day_target, user_id=user_id, meal_sizes=day_meal_sizes
         )
 
-        # Single bounded repair step (point 3): at most one extra solve,
-        # regardless of range length.
-        repaired_recipes_by_meal, repaired_totals, swapped_meal_key, repaired_subs, repaired_loss = dms.repair_day_if_needed(
-            recipes_by_meal=recipes_by_meal,
-            meals_map=meals_map,
-            day_totals=day_totals,
-            macro_target=day_target,
-            allowed_ids_today=allowed_ids_today,
-            eligible_by_meal_type=eligible_by_meal_type,
-            recipe_macros=recipe_macros,
-            plan_counts=plan_counts,
-            previous_day_recipes=previous_day_recipes,
-            last_eaten=last_eaten,
-            flex_stats=flex_stats,
-            recipe_lookup=recipe_lookup,
-            trial_meal_types=repair_trial_types,
-            user_id=user_id,
-            meal_sizes=day_meal_sizes,
-        )
-
-        if swapped_meal_key is not None:
-            # A real substitution happened. repair_day_if_needed already
-            # solved this exact candidate internally to decide the swap
-            # was good — reuse that result instead of re-solving it here
-            # (used to call optimize_subrecipes a second time on the same
-            # inputs, doubling the LP cost of every successful repair for
-            # no reason).
-            optimized_subs, loss, day_totals = repaired_subs, repaired_loss, repaired_totals
-            recipes_by_meal = repaired_recipes_by_meal
+        # Day off target: look for dishes that fit it better. Each day gets
+        # an even share of the time left, so one hard day can't use it all.
+        now = time.monotonic()
+        share = search_left / (len(available_dates) - day_index)
+        latest = request_started + DISH_SEARCH_LATEST_S
+        simple_repair = bool(day_meal_sizes) or not dish_search.can_search(recipes_by_meal)
+        if not simple_repair and share > 0 and now < latest:
+            better_recipes, better_totals, changed_keys, better_subs, better_loss = dish_search.improve_day(
+                recipes_by_meal=recipes_by_meal,
+                day_totals=day_totals,
+                macro_target=day_target,
+                allowed_ids_today=allowed_ids_today,
+                eligible_by_meal_type=eligible_by_meal_type,
+                recipe_lookup=recipe_lookup,
+                user_prefs=user_prefs,
+                plan_counts=plan_counts,
+                previous_day_recipes=previous_day_recipes,
+                batch_counts=batch_counts,
+                user_id=user_id,
+                deadline=min(now + share, latest),
+            )
+            search_left -= time.monotonic() - now
+            if changed_keys:
+                recipes_by_meal, day_totals = better_recipes, better_totals
+                optimized_subs, loss = better_subs, better_loss
+        elif simple_repair:
+            # The client shaped this day's meals (or the search can't handle
+            # it): keep the simple repair, which solves with those sizes.
+            repaired_recipes, repaired_totals, swapped_meal_key, repaired_subs, repaired_loss = dms.repair_day_if_needed(
+                recipes_by_meal=recipes_by_meal,
+                meals_map=meals_map,
+                day_totals=day_totals,
+                macro_target=day_target,
+                allowed_ids_today={
+                    rid for rid in allowed_ids_today
+                    if not (user_prefs.get(rid) or {}).get("dont_include")
+                },
+                eligible_by_meal_type=eligible_by_meal_type,
+                recipe_macros=recipe_macros,
+                plan_counts=plan_counts,
+                previous_day_recipes=previous_day_recipes,
+                last_eaten=last_eaten,
+                flex_stats=flex_stats,
+                recipe_lookup=recipe_lookup,
+                trial_meal_types=repair_trial_types,
+                user_id=user_id,
+                meal_sizes=day_meal_sizes,
+            )
+            if swapped_meal_key is not None:
+                recipes_by_meal, day_totals = repaired_recipes, repaired_totals
+                optimized_subs, loss = repaired_subs, repaired_loss
 
         # Deviation must accrue against the client's stable BASE target,
         # never the carryover-adjusted day_target — confirmed bug
